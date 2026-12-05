@@ -34,7 +34,7 @@
 #                    Unsloth's UD-Q4_K_XL (768k, 64 GB of RAM; an engine of its own: run 'MODEL=q35 bash build.sh' first; of the
 #                    options below that change the profile only --no-pictures; docs/QWEN4-35B.md); qwen4_35b_q8: the same
 #                    model in Unsloth's UD-Q8_K_XL (262k; its experts do not all fit the cards, the engine keeps the coldest in
-#                    RAM; the same engine as qwen4_35b, no pictures yet)
+#                    RAM; the same engine and options as qwen4_35b)
 #   --models DIR     the model files somewhere else (for example already downloaded); missing ones are downloaded there
 #   --strata DIR     an existing Strata checkout at v0.2.9 instead of DATA/strata-v0.2.9
 #   --no-pictures    no projector download, no encoder build, a profile without pictures
@@ -149,7 +149,6 @@ done
 if [ "$MODEL" = qwen4_35b ] || [ "$MODEL" = qwen4_35b_q8 ]; then   # one profile, measured as it is (docs/QWEN4-35B.md)
   [ "$RAM_SET$PICTURES_GPU$CPU_EXPERTS$CODER$FAST" = 00000 ] && [ "$PRIOR" = 0 ] ||
     die "--model $MODEL: one profile only (no --ram, --pictures-gpu, --cpu-experts, --coder, --fast, --route-prior)"
-  [ "$MODEL" = qwen4_35b_q8 ] && PICTURES=0   # its projector is not tried with Strata's encoder yet (the q4 one is, upstream)
 fi
 abspath() { case "$1" in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
 DATA=$(abspath "$DATA")
@@ -180,7 +179,7 @@ esac
 NEXTN=0   # the draft layer inside the model's GGUF (Qwen4-35B-A3B's blk.40), not prepared from Qwen's checkpoint
 { [ "$MODEL" = qwen4_35b ] || [ "$MODEL" = qwen4_35b_q8 ]; } && NEXTN=1
 SHARD1=${NEEDED[0]}
-[ "$MODEL" = qwen4_35b ] && MMPROJ=$QWEN4_MMPROJ
+[ "$MODEL" = qwen4_35b ] || [ "$MODEL" = qwen4_35b_q8 ] && MMPROJ=$QWEN4_MMPROJ
 [ "$PICTURES" = 1 ] && NEEDED+=("$MMPROJ")
 TODO=0
 todo() { TODO=$((TODO + 1)); say "to do: $*"; }
@@ -296,8 +295,7 @@ fi
 # Qwen4-35B-A3B's chat template and reasoning-effort words in Strata's server (engine-q35/serve_qwen4.py: behind the config's
 # "family": "qwen4", so the same checkout still serves Flash-Next as before), and its pre-tokenizer in the picture encoder
 if [ "$MODEL" = qwen4_35b ] || [ "$MODEL" = qwen4_35b_q8 ]; then
-  if grep -qs EFFORT_QWEN4 "$STRATA/serve/frontend.py" &&
-     { [ "$MODEL" = qwen4_35b_q8 ] || grep -qs 'v = "qwen35"' "$STRATA/tools/vision/gguf_meta.h"; }; then   # the q8 profile has no pictures
+  if grep -qs EFFORT_QWEN4 "$STRATA/serve/frontend.py" && grep -qs 'v = "qwen35"' "$STRATA/tools/vision/gguf_meta.h"; then
     ok "Strata's server knows Qwen4"
   elif [ "$CHECK" = 1 ]; then
     todo "teach Strata's server Qwen4's template (engine-q35/serve_qwen4.py)"

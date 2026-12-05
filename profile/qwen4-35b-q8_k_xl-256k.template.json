@@ -9,6 +9,14 @@
  "exe": "{{EXE}}",
  "cwd": "{{RELEASE}}/engine",
  "log": "{{LOGS}}/strata-split-2.log",
+ "vision": {
+  "exe": "{{VISION_EXE}}",
+  "mmproj": "{{MODELS}}/mmproj-F16.gguf",
+  "model": "{{MODELS}}/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+  "gpu": false,
+  "max_tokens": 1024,
+  "cuda_device": 0
+ },
  "args": [
   "--native",
   "{{MODELS}}/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
@@ -25,7 +33,8 @@
   "--conversation-cache-mib",
   "4000",
   "--batch",
-  "1"
+  "1",
+  "--vision"
  ],
  "env": {
   "FNX_ARENA": "1",
@@ -38,7 +47,7 @@
   "FNX_DRAFT_CALL_MS": "1.5",
   "FNX_DRAFT_MIN_P": "0.7",
   "FNX_DRAFT_ROW_MS": "10",
-  "FNX_EXPERT_PROFILE": "{{RELEASE}}/engine/data/expert-routes-q35.bin",
+  "FNX_EXPERT_PROFILE": "{{RELEASE}}/engine/data/expert-routes-q8.bin",
   "FNX_EXPERT_RAM_GIB": "0",
   "FNX_FOLD": "7",
   "FNX_HC1": "5",

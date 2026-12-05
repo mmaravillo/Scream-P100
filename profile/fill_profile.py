@@ -143,12 +143,10 @@ def main():
         sys.exit("--gpu: two different card numbers, e.g. 0,1")
     template, files = MODELS[a.model]
     if a.model in ("qwen4_35b", "qwen4_35b_q8"):
-        # measured with the 96 GB mode, both cards' experts in VRAM, no CPU path (docs/QWEN4-35B.md); pictures are measured
-        # for qwen4_35b with the encoder on the CPU, the q8 profile has none
+        # measured with the 96 GB mode, both cards' experts in VRAM, no CPU path (docs/QWEN4-35B.md); pictures run the
+        # encoder on the CPU for both (qwen4_35b: upstream #26, qwen4_35b_q8: ours, measurement still owed)
         if low or a.ram != "96" or a.cpu_experts or a.coder or a.fast or a.pictures_gpu or float(a.route_prior) != 0:
             sys.exit(f"--model {a.model}: the default mode only (no --ram, --cpu-experts, --coder, --fast, --pictures-gpu, --route-prior)")
-        if a.model == "qwen4_35b_q8":
-            a.vision_exe = None
     if not a.exe:   # the low-RAM modes have an engine of their own (build.sh --32g); Qwen4-35B-A3B its own (MODEL=q35)
         a.exe = str(RELEASE / ("build-32g" if low else "build-q35" if a.model in ("qwen4_35b", "qwen4_35b_q8") else "build") / "split" / "strata-split-2")
     values = {"{{RELEASE}}": str(RELEASE), "{{EXE}}": str(Path(a.exe).resolve()),
