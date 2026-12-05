@@ -179,6 +179,22 @@ if(STRATA_BUILD_TESTS)
   target_compile_options(split_moe_tile_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
   set_target_properties(split_moe_tile_test PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CXX_STANDARD 17)
   target_link_libraries(split_moe_tile_test PRIVATE Threads::Threads)
+  # the decode row kernel run on a GPU at the real shapes, resident and slot job forms (rows_check.py compares its output with fp64); not a ctest
+  add_executable(split_moe_rows_test ${_sp}/tools/moe_rows_test.cu ${_sp}/src/gguf.cpp)
+  target_include_directories(split_moe_rows_test PRIVATE ${_sp}/src ${_sp}/tools ${STRATA_GGML_DIR}/ggml/src/ggml-cuda ${STRATA_GGML_DIR}/ggml/src
+                             ${STRATA_GGML_DIR}/ggml/include)
+  target_compile_definitions(split_moe_rows_test PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_Q35=${_fnx_q35})
+  target_compile_options(split_moe_rows_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
+  set_target_properties(split_moe_rows_test PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CXX_STANDARD 17)
+  target_link_libraries(split_moe_rows_test PRIVATE Threads::Threads)
+  # the FNX_DENSE_F16ACT dense GEMV kernel at synthetic shapes against fp64 (x16_test.cu); runs beside a server, a few MiB
+  add_executable(split_x16_test ${_sp}/tools/x16_test.cu)
+  target_include_directories(split_x16_test PRIVATE ${_sp}/src ${_sp}/tools ${STRATA_GGML_DIR}/ggml/src/ggml-cuda ${STRATA_GGML_DIR}/ggml/src
+                             ${STRATA_GGML_DIR}/ggml/include)
+  target_compile_definitions(split_x16_test PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_Q35=${_fnx_q35})
+  target_compile_options(split_x16_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
+  set_target_properties(split_x16_test PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CXX_STANDARD 17)
+  target_link_libraries(split_x16_test PRIVATE Threads::Threads)
   # fnx_run: sFNX's test driver (teacher-forced logits to an .lgr file, prompt/decode checks), the same engine objects with its own main
   set(_sp_run_src ${_sp_engine})
   list(REMOVE_ITEM _sp_run_src ${_sp}/tools/sfnx.cpp)
