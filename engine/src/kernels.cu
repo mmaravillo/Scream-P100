@@ -112,6 +112,14 @@ struct Q8Twin {
     float* td;
 };
 std::vector<Q8Twin>& q8_twins();
+// FNX_DENSE_F16ACT: the FP16 activation rows paired with a q8_1 buffer, so the dense GEMVs can take them instead of its
+// int8 twin; a buffer whose writer also fills the FP16 rows registers a pair (part 0 holds the registry as the twins do)
+struct X16Pair {
+    const char* q8;
+    size_t bytes;
+    uint16_t* xh;
+};
+std::vector<X16Pair>& x16_pairs();
 namespace {
 // the twin of the q8_1 rows starting at y (rows of n columns), or nulls
 void twin_of(const void* y, int n, int8_t*& tq, float*& td) {
@@ -127,8 +135,32 @@ void twin_of(const void* y, int n, int8_t*& tq, float*& td) {
             return;
         }
 }
+// the FP16 rows of the same activations, rows of n halfs at xh + r n as the twin's at tq + r n; null when unpaired
+void x16_of(const void* y, int n, const uint16_t*& xh) {
+    xh = nullptr;
+    if (n % 32) return;   // the q8_1 block is 32 wide: rows not in its units stay on the q8_1 path
+    for (const X16Pair& p : x16_pairs())
+        if ((const char*) y >= p.q8 && (const char*) y < p.q8 + p.bytes) {
+            const size_t off = (size_t) ((const char*) y - p.q8), rb = (size_t) (n / 32) * 36;
+            if (off % rb) return;   // between rows: the q8_1 path takes it
+            xh = p.xh + (off / rb) * n;
+            return;
+        }
+}
+// the writer's view of the same lookup: the kernel that fills a buffer's q8_1 rows fills its FP16 pair too
+void x16_of_w(const void* y, int n, uint16_t*& xh) {
+    xh = nullptr;
+    if (n % 32) return;
+    for (const X16Pair& p : x16_pairs())
+        if ((const char*) y >= p.q8 && (const char*) y < p.q8 + p.bytes) {
+            const size_t off = (size_t) ((const char*) y - p.q8), rb = (size_t) (n / 32) * 36;
+            if (off % rb) return;
+            xh = p.xh + (off / rb) * n;
+            return;
+        }
+}
 
-__global__ void k_quantize(const float* x, block_q8_1* q, int n, int8_t* tq, float* td) {
+__global__ void k_quantize(const float* x, block_q8_1* q, int n, int8_t* tq, float* td, uint16_t* __restrict__ xh = nullptr) {
     const int row = blockIdx.y, b = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (b >= n / 32) return;
     const float xi = x[(size_t) row * n + b * 32 + lane];
@@ -142,6 +174,8 @@ __global__ void k_quantize(const float* x, block_q8_1* q, int n, int8_t* tq, flo
         tq[(size_t) row * n + b * 32 + lane] = qv;
         if (lane == 0) td[(size_t) row * (n / 32) + b] = __half2float(__float2half(d));
     }
+    // FNX_DENSE_F16ACT: the same value as an FP16 row (kernels.hpp's pair of q), so the next dense GEMV skips the grid
+    if (xh) xh[(size_t) row * n + b * 32 + lane] = __half_as_ushort(__float2half_rn(xi));
 }
 
 // ---------------------------------------------------------------- jobs of quantized matrix x vectors
@@ -1097,12 +1131,24 @@ void q8_untwin(const void* q8) {
     if (it == v.end()) throw std::runtime_error("q8_untwin: a buffer with no twin");
     v.erase(it);
 }
+std::vector<X16Pair>& x16_pairs() {
+    static std::vector<X16Pair> v;
+    return v;
+}
+void q8_x16_pair(const void* q8, size_t bytes, uint16_t* xh) { x16_pairs().push_back({(const char*) q8, bytes, xh}); }
+void q8_x16_unpair(const void* q8) {
+    auto& v = x16_pairs();
+    const auto it = std::find_if(v.begin(), v.end(), [&](const X16Pair& p) { return p.q8 == (const char*) q8; });
+    if (it != v.end()) v.erase(it);
+}
 
 void quantize_q8_1(const float* x, void* q, int n, int rows, void* st) {
     int8_t* tq;
     float* td;
     twin_of(q, n, tq, td);
-    k_quantize<<<dim3((n / 32 + 7) / 8, rows), 256, 0, (cudaStream_t) st>>>(x, (block_q8_1*) q, n, tq, td);
+    uint16_t* xhw = nullptr;   // FNX_DENSE_F16ACT
+    x16_of_w(q, n, xhw);
+    k_quantize<<<dim3((n / 32 + 7) / 8, rows), 256, 0, (cudaStream_t) st>>>(x, (block_q8_1*) q, n, tq, td, xhw);
     ck_launch("quantize_q8_1");
 }
 
@@ -1276,7 +1322,12 @@ void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_no
     a.lod = a.ssp + (size_t) T * H_NS + (size_t) T * LR / 2;   // lo as int8, or f16 (FNX_HC_F16)
     // the barrier's counter: the last float of a scratch sized for MAXT rows, so it stays put whatever T is
     a.bar = (unsigned*) (scratch + hc_scratch_floats(MAXT) - 1);
-    if (q8) twin_of(q8, N, a.tq, a.td);
+    if (q8) {
+        twin_of(q8, N, a.tq, a.td);
+        uint16_t* xhw = nullptr;   // FNX_DENSE_F16ACT
+        x16_of_w(q8, N, xhw);
+        a.xh = xhw;
+    }
     static const int up2 = [] {
         const int u = (int) env_int("FNX_HC_UP2", 0);
         if (u < 0 || u > 3) throw std::runtime_error("FNX_HC_UP2: a sum of 1 (the next share's up weights early) and 2 (a later share's to L2)");
@@ -2093,7 +2144,9 @@ void gdn_core(const float* qkvz, const float* ab, float* hist, const float* conv
     int8_t* tq;
     float* td;
     twin_of(yq, nv * HS, tq, td);
-#define FNX_GDN(t) k_gdn_core<t><<<nv * GDN_Q, GDN_THREADS, 0, s>>>(qkvz, ab, hist, convw, dt, a, nw, S, y, ctl, scratch, snap, hsnap, nk, nv, vmap, eps, tq, td, y32, GdnLanes{})
+    uint16_t* xhw = nullptr;   // FNX_DENSE_F16ACT: the FP16 pair of yq's rows, if there is one
+    x16_of_w(yq, nv * HS, xhw);
+#define FNX_GDN(t) k_gdn_core<t><<<nv * GDN_Q, GDN_THREADS, 0, s>>>(qkvz, ab, hist, convw, dt, a, nw, S, y, ctl, scratch, snap, hsnap, nk, nv, vmap, eps, tq, td, y32, GdnLanes{}, xhw)
     switch (T) {
         case 1: FNX_GDN(1); break;
         case 2: FNX_GDN(2); break;
@@ -2124,9 +2177,11 @@ void gdn_core_lanes(const float* qkvz, const float* ab, const float* convw, cons
     int8_t* tq;
     float* td;
     twin_of(yq, nv * HS, tq, td);
+    uint16_t* xhw = nullptr;   // FNX_DENSE_F16ACT
+    x16_of_w(yq, nv * HS, xhw);
     k_gdn_core<1><<<dim3(nv * GDN_Q, T), GDN_THREADS, 0, (cudaStream_t) st>>>(qkvz, ab, nullptr, convw, dt, a, nw, nullptr, (block_q8_1*) yq,
                                                                               nullptr, scratch, nullptr, nullptr, nk, nv, vmap, eps, tq, td,
-                                                                              nullptr, gl);
+                                                                              nullptr, gl, xhw);
     ck_launch("gdn_core_lanes");
 }
 
@@ -2138,8 +2193,10 @@ void gdn_core_segs(const float* qkvz, const float* ab, const float* convw, const
     int8_t* tq;
     float* td;
     twin_of(yq, nv * HS, tq, td);
+    uint16_t* xhw = nullptr;   // FNX_DENSE_F16ACT
+    x16_of_w(yq, nv * HS, xhw);
 #define FNX_GDN(t) k_gdn_core<t><<<dim3(nv * GDN_Q, nseg), GDN_THREADS, 0, s>>>(qkvz, ab, nullptr, convw, dt, a, nw, nullptr, (block_q8_1*) yq, \
-                                                                          nullptr, scratch, nullptr, nullptr, nk, nv, vmap, eps, tq, td, nullptr, gl)
+                                                                          nullptr, scratch, nullptr, nullptr, nk, nv, vmap, eps, tq, td, nullptr, gl, xhw)
     switch (T) {
         case 1: FNX_GDN(1); break;
         case 2: FNX_GDN(2); break;
@@ -2481,7 +2538,7 @@ void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs
     ck_launch(down ? "moe_down" : "moe_gate_up");
 }
 
-__global__ void k_swiglu_stacked(const float* gu, block_q8_1* hq, int ffs, int8_t* tq, float* td) {
+__global__ void k_swiglu_stacked(const float* gu, block_q8_1* hq, int ffs, int8_t* tq, float* td, uint16_t* __restrict__ xh = nullptr) {
     const int t = blockIdx.y, b = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (b >= ffs / 32) return;
     const float* g = gu + (size_t) t * 2 * ffs;
@@ -2496,6 +2553,8 @@ __global__ void k_swiglu_stacked(const float* gu, block_q8_1* hq, int ffs, int8_
         tq[(size_t) t * ffs + b * 32 + lane] = qv;
         if (lane == 0) td[(size_t) t * (ffs / 32) + b] = __half2float(__float2half(d));
     }
+    // FNX_DENSE_F16ACT: the same value as an FP16 row (kernels.hpp's pair of hq), for the shared down GEMV
+    if (xh) xh[(size_t) t * ffs + b * 32 + lane] = __half_as_ushort(__float2half_rn(xi));
 }
 }  // namespace
 
@@ -2563,7 +2622,9 @@ void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st) {
     int8_t* tq;
     float* td;
     twin_of(hq, ffs, tq, td);
-    k_swiglu_stacked<<<dim3((ffs / 32 + 7) / 8, T), 256, 0, (cudaStream_t) st>>>(gu, (block_q8_1*) hq, ffs, tq, td);
+    uint16_t* xhw = nullptr;   // FNX_DENSE_F16ACT
+    x16_of_w(hq, ffs, xhw);
+    k_swiglu_stacked<<<dim3((ffs / 32 + 7) / 8, T), 256, 0, (cudaStream_t) st>>>(gu, (block_q8_1*) hq, ffs, tq, td, xhw);
     ck_launch("swiglu_stacked_q8_1");
 }
 #endif
@@ -2604,6 +2665,32 @@ void q8s_launch(const Q8Segs& g, int rows, int cols, const block_q8_1* y, int T,
     twin_of(y, cols, tq, td);
     if (tq) q8s_launch<R, true, SEG>(g, rows, cols, y, tq, td, T, s);
     else q8s_launch<R, false, SEG>(g, rows, cols, y, nullptr, nullptr, T, s);
+}
+// FNX_DENSE_F16ACT: the same grid and the same T switch over the FP16 activation rows (dense.cuh's k_q8s_x16)
+template <int R, bool SEG>
+void q8s_launch_x16(const Q8Segs& g, int rows, int cols, const uint16_t* xh, int T, cudaStream_t s) {
+    const dim3 grid((rows + Q8S_THREADS / 32 * R - 1) / (Q8S_THREADS / 32 * R));
+#define FNX_QX(t) k_q8s_x16<t, R, SEG><<<grid, Q8S_THREADS, 0, s>>>(g, rows, cols, xh)
+    switch (T) {
+        case 1: FNX_QX(1); break;
+        case 2: FNX_QX(2); break;
+        case 3: FNX_QX(3); break;
+        case 4: FNX_QX(4); break;
+        case 5: FNX_QX(5); break;
+        case 6: FNX_QX(6); break;
+        case 7: FNX_QX(7); break;
+        case 8: FNX_QX(8); break;
+        case 9: FNX_QX(9); break;
+        case 10: FNX_QX(10); break;
+        case 11: FNX_QX(11); break;
+        case 12: FNX_QX(12); break;
+        case 13: FNX_QX(13); break;
+        case 14: FNX_QX(14); break;
+        case 15: FNX_QX(15); break;
+        case 16: FNX_QX(16); break;
+        default: throw std::runtime_error("q8s_gemv (x16): T out of range");
+    }
+#undef FNX_QX
 }
 #if !FNX_27B
 template <int R, int MINB>
@@ -2673,6 +2760,37 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
     if (cols % 16) throw std::runtime_error("q8s_gemv: columns must be a multiple of 16");
     const block_q8_1* yq = (const block_q8_1*) y;
     cudaStream_t s = (cudaStream_t) st;
+    const uint16_t* xh;
+    x16_of(y, cols, xh);
+    if (xh) {   // FNX_DENSE_F16ACT: a paired FP16 row set stands for the twin (FNX_DENSE_H takes none of these); the same
+                // rows-per-warp choice as the q8_1 path below, the two launches of a wide window included
+        if constexpr (SEG) {
+            if (rows < 8192) throw std::runtime_error("q8s_gemv_segs: compiled for 8192 rows or more (q, k and v)");
+            if (T <= 6) q8s_launch_x16<2, SEG>(g, rows, cols, xh, T, s);
+            else q8s_launch_x16<4, SEG>(g, rows, cols, xh, T, s);
+        } else {
+#if FNX_27B
+            if (T <= 2) q8s_launch_x16<2, SEG>(g, rows, cols, xh, T, s);
+            else if (T <= 4) q8s_launch_x16<1, SEG>(g, rows, cols, xh, T, s);
+            else if (rows >= 8192) q8s_launch_x16<4, SEG>(g, rows, cols, xh, T, s);
+            else q8s_launch_x16<2, SEG>(g, rows, cols, xh, T, s);
+#else
+            static_assert(FNX_Q8S_TWO_T > 8, "FNX_Q8S_TWO_T: the two launches are 8 rows and the rest");
+            if (rows >= 2048 && T >= FNX_Q8S_TWO_T) {
+                Q8Segs h = g;
+                for (int i = 0; i < Q8S_SEGS; ++i) h.out[i] += (size_t) 8 * g.stride[i];
+                q8s_run<SEG>(g, rows, cols, y, 8, st);
+                q8s_run<SEG>(h, rows, cols, (const char*) y + (size_t) 8 * (cols / 32) * sizeof(block_q8_1), T - 8, st);
+                return;
+            }
+            if (rows >= 8192 && T >= FNX_Q8S_R4_T) q8s_launch_x16<4, SEG>(g, rows, cols, xh, T, s);
+            else if (rows >= 2048) q8s_launch_x16<2, SEG>(g, rows, cols, xh, T, s);
+            else q8s_launch_x16<1, SEG>(g, rows, cols, xh, T, s);
+#endif
+        }
+        ck_launch("q8s_gemv (x16)");
+        return;
+    }
     // rows per warp (every row's sum takes the same steps in the same order whatever the choice): four for big matrices from
     // FNX_Q8S_R4_T rows of window on (dense.cuh; activation loads shared by more rows; the segmented variant past 6), two below
     // that and for 2048 to 8191 rows (2560 x 3072: 2-30 % faster than one), one under 2048. The segmented variant only

@@ -50,6 +50,7 @@ struct HcArgs {
     block_q8_1* q8;      // mixed as q8_1 too, or null
     int8_t* tq = nullptr;   // and its split twin, or null
     float* td = nullptr;
+    uint16_t* xh = nullptr;   // FNX_DENSE_F16ACT: mixed as q8's FP16 pair rows, or null
     int up2 = 0;            // FNX_HC_UP2 (idea 62): 1 the next share's up weights after the share's dots, 2 a later share's to L2 early
 };
 
@@ -447,6 +448,8 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
             a.tq[(size_t) warp * N + b * 32 + lane] = qv;
             if (lane == 0) a.td[(size_t) warp * (N / 32) + b] = __half2float(__float2half(dq));
         }
+        // FNX_DENSE_F16ACT: the same value as an FP16 row (kernels.hpp's pair of a.q8), so the dense GEMVs skip the grid
+        if (a.xh) a.xh[(size_t) warp * N + b * 32 + lane] = __half_as_ushort(__float2half_rn(xi));
     }
     } while ((vb += grid) < H_UPS);
 }

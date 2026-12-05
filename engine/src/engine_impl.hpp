@@ -48,6 +48,9 @@ struct CardBuf {
     Job *jobs_gu, *jobs_dn, *dense[MAXT + 1];
     float *gu, *part;
     uint16_t *xh16 = nullptr, *h16 = nullptr;   // FNX_P100_ROWS: mixed and h as FP16, for the row kernel
+    uint16_t* xa16 = nullptr;                   // FNX_DENSE_F16ACT: xq's paired FP16 rows (the activations before their
+                                                // q8_1 grid), which the dense GEMVs then read instead of the int8 twin
+    uint16_t *sa16 = nullptr, *za16 = nullptr;  // the same pairs for sh_hq (the shared FFN slice) and lzq (the latent's z)
     // edge0_patch.py (FNX_LATENT): D's output, its f16 rows (t * LAT_G + group), z and its q8_1, U's output [T][N]
     float *lxl = nullptr, *lz = nullptr, *latu = nullptr;
     uint16_t* lxl16 = nullptr;

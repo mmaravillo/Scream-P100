@@ -26,7 +26,8 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
                                                          float* __restrict__ hsnap, int nk, int nv, const int* __restrict__ vmap,
                                                          float eps,
                                                          int8_t* __restrict__ tq, float* __restrict__ td,
-                                                         float* __restrict__ y32, GdnLanes gl) {
+                                                         float* __restrict__ y32, GdnLanes gl,
+                                                         uint16_t* __restrict__ xh = nullptr) {
     const int lv = blockIdx.x / GDN_Q, qq = blockIdx.x % GDN_Q, vm = vmap[lv], kh = vm & 255, s0 = vm >> 8, tid = threadIdx.x;
     const int ch = (2 * nk + nv) * HS, row_stride = ch + nv * HS;
     // with lanes: blockIdx.y is a lane's segment of T rows from window row r0 (row0 null: one row, r0 = the segment), on
@@ -220,6 +221,8 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
             tq[(size_t) t * nv * HS + lv * HS + b * 32 + lane] = qv;
             if (lane == 0) td[(size_t) t * (nv * HS / 32) + lv * 4 + b] = __half2float(__float2half(d));
         }
+        // FNX_DENSE_F16ACT: the same value as an FP16 row (kernels.hpp's pair of yq), so the next dense GEMV skips the grid
+        if (xh) xh[(size_t) t * nv * HS + lv * HS + b * 32 + lane] = __half_as_ushort(__float2half_rn(xi));
     }
     if (tid == 0) counters[lv] = 0u;
 }

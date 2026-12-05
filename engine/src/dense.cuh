@@ -213,6 +213,88 @@ __global__ void __launch_bounds__(Q8S_THREADS) k_q8s(const Q8Segs g, int rows, i
     q8s_block<T, Q8S_R, SPLIT, SEG, X, TC>(g, rows, cols, y, tq, td, blockIdx.x);
 }
 
+// FNX_DENSE_F16ACT: the same sums with the activations as FP16 rows (xh: T rows of cols halfs, like the twin's tq rows of
+// cols int8s), so the q8_1 activation grid is not taken; the weights keep their Q8_0 grid and every sum stays FP32. One
+// 32-block is two 16-value loads against the warp's held weight bytes; each block's products sum in FP32 and take the
+// block's scale once, as q8s_block does with its exact int sum.
+template <int T, int Q8S_R, bool SEG>
+__device__ __forceinline__ void q8s_block_x16(const Q8Segs& g, int rows, int cols, const uint16_t* __restrict__ xh, int bx) {
+    constexpr int Q8S_ROWS = Q8S_THREADS / 32 * Q8S_R;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = bx * Q8S_ROWS + warp * Q8S_R, nb = cols / 32;
+    const int8_t* qr[Q8S_R];
+    const uint16_t* dr[Q8S_R];
+    if constexpr (SEG) {
+#pragma unroll
+        for (int r = 0; r < Q8S_R; ++r) {
+            const int row = min(row0 + r, rows - 1), s = q8s_seg(g, row), lr = row - q8s_pick(s, 0, g.end[0], g.end[1]);
+            qr[r] = q8s_pick(s, g.q[0], g.q[1], g.q[2]) + (size_t) lr * cols;
+            dr[r] = q8s_pick(s, g.d[0], g.d[1], g.d[2]) + (size_t) lr * nb;
+        }
+    }
+    auto wq = [&](int r) { return SEG ? qr[r] : g.q[0] + (size_t) min(row0 + r, rows - 1) * cols; };
+    auto wd = [&](int r) { return SEG ? dr[r] : g.d[0] + (size_t) min(row0 + r, rows - 1) * nb; };
+    float acc[Q8S_R][T];
+#pragma unroll
+    for (int r = 0; r < Q8S_R; ++r)
+#pragma unroll
+        for (int t = 0; t < T; ++t) acc[r][t] = 0.f;
+#pragma unroll 2
+    for (int c = lane * 16; c < cols; c += 512) {
+        const int b = c >> 5;
+        int4 w[Q8S_R];
+        float dw[Q8S_R];
+        float2 wf[Q8S_R][8];
+#pragma unroll
+        for (int r = 0; r < Q8S_R; ++r) {
+            w[r] = __ldg(reinterpret_cast<const int4*>(wq(r) + c));
+            dw[r] = __half2float(__ushort_as_half(__ldg(wd(r) + b)));
+            const uint32_t u[4] = {(uint32_t) w[r].x, (uint32_t) w[r].y, (uint32_t) w[r].z, (uint32_t) w[r].w};
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                wf[r][2 * q] = make_float2((float) (int8_t) (u[q] & 0xff), (float) (int8_t) ((u[q] >> 8) & 0xff));
+                wf[r][2 * q + 1] = make_float2((float) (int8_t) ((u[q] >> 16) & 0xff), (float) (int8_t) ((u[q] >> 24) & 0xff));
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const uint4* xr = reinterpret_cast<const uint4*>(xh + (size_t) t * cols + c);
+            const uint4 v0 = __ldg(xr), v1 = __ldg(xr + 1);
+            const uint32_t a[8] = {(uint32_t) v0.x, (uint32_t) v0.y, (uint32_t) v0.z, (uint32_t) v0.w,
+                                   (uint32_t) v1.x, (uint32_t) v1.y, (uint32_t) v1.z, (uint32_t) v1.w};
+            float2 xf[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) xf[j] = __half22float2(*reinterpret_cast<const __half2*>(&a[j]));
+#pragma unroll
+            for (int r = 0; r < Q8S_R; ++r) {
+                if (row0 + r >= rows) break;
+                float s = 0.f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) s = fmaf(wf[r][j].x, xf[j].x, fmaf(wf[r][j].y, xf[j].y, s));
+                acc[r][t] = fmaf(dw[r], s, acc[r][t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Q8S_R; ++r)
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float v = acc[r][t];
+#pragma unroll
+            for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0 && row0 + r < rows) {
+                const int row = row0 + r, s = SEG ? q8s_seg(g, row) : 0;
+                q8s_pick(s, g.out[0], g.out[1], g.out[2])[(size_t) t * q8s_pick(s, g.stride[0], g.stride[1], g.stride[2]) + row -
+                                                          q8s_pick(s, 0, g.end[0], g.end[1])] = v;
+            }
+        }
+}
+
+template <int T, int Q8S_R, bool SEG>
+__global__ void __launch_bounds__(Q8S_THREADS) k_q8s_x16(const Q8Segs g, int rows, int cols, const uint16_t* __restrict__ xh) {
+    q8s_block_x16<T, Q8S_R, SEG>(g, rows, cols, xh, blockIdx.x);
+}
+
 // The shared expert inside the routed experts' launches (no second stream): its gate|up as extra blocks of the router's
 // launch, its swiglu and down as an extra row of blocks of the routed down's. Both matrices have fewer than 4096 rows:
 // q8s with one row a warp, as q8s_gemv runs them alone. Its FF slice is SH_MAXF at most (model.hpp).

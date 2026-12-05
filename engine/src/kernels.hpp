@@ -48,6 +48,11 @@ void q8_twin(const void* q8, size_t bytes, int8_t* tq, float* td);
 // forgets q8's twin: with the buffers it names when they are freed (the registry outlives an engine: a stale entry
 // would hand the next engine's buffer at the same address a freed twin)
 void q8_untwin(const void* q8);
+// FNX_DENSE_F16ACT: pairs a q8_1 activation buffer with FP16 rows its writer also fills (row r of n columns at
+// xh + r n, like the twin's tq); a dense GEMV over a paired buffer takes the FP16 rows and skips the activation's
+// q8_1 grid (the weights keep theirs). Unpair with the buffer, as q8_untwin.
+void q8_x16_pair(const void* q8, size_t bytes, uint16_t* xh);
+void q8_x16_unpair(const void* q8);
 // out[out_row][r] = W[job.w][r] . y[y_row] for every job in jobs[0..*njobs) (or njobs_host when njobs is null)
 void mmvq(const DW& W, size_t w_stride, const Job* jobs, const int* njobs, int njobs_max, const void* y,
           float* out, int out_stride, void* st);

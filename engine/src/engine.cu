@@ -324,6 +324,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             b->lzq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(LAT_W));
             q8_twin(b->lzq, (size_t) MAXT * q8_1_bytes(LAT_W), dalloc<int8_t>((size_t) MAXT * LAT_W), dalloc<float>((size_t) MAXT * LAT_W / 32));
             own([q = (const void*) b->lzq] { q8_untwin(q); });
+            if (std::getenv("FNX_DENSE_F16ACT")) {   // lzq's FP16 pair: rows of LAT_W, and of LAT_HW at their own stride
+                b->za16 = dalloc<uint16_t>((size_t) MAXT * LAT_W);
+                q8_x16_pair(b->lzq, (size_t) MAXT * q8_1_bytes(LAT_W), b->za16);
+                own([q = (const void*) b->lzq] { q8_x16_unpair(q); });
+            }
             if (g_lat_split) {   // edge0_patch6.py
                 b->lxg_in = hxalloc<unsigned long long>(lat_x_words());
                 b->lzs_in = hxalloc<unsigned long long>(lat_x_words());
@@ -336,6 +341,18 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             q8_twin(b->xq, (size_t) P * q8_1_bytes(N), dalloc<int8_t>((size_t) P * N), dalloc<float>((size_t) P * N / 32));
             q8_twin(b->sh_hq, (size_t) MAXT * q8_1_bytes(ffs), dalloc<int8_t>((size_t) MAXT * ffs), dalloc<float>((size_t) MAXT * ffs / 32));
             for (const void* q : {(const void*) b->xq, (const void*) b->sh_hq}) own([q] { q8_untwin(q); });
+        }
+        if (std::getenv("FNX_DENSE_F16ACT")) {
+            // the FP16 pairs (kernels.hpp): hc_read, quantize_q8_1, gdn_core and swiglu_stacked lay their rows here too,
+            // and the dense GEMVs over these buffers read the FP16 rows instead of the int8 twin, so the activations'
+            // q8_1 grid is not taken. P rows of N halfs cover every row count xq's writers use (P >= HC * MAXT)
+            b->xa16 = dalloc<uint16_t>((size_t) P * N);
+            q8_x16_pair(b->xq, (size_t) P * q8_1_bytes(N), b->xa16);
+            own([q = (const void*) b->xq] { q8_x16_unpair(q); });
+            b->sa16 = dalloc<uint16_t>((size_t) MAXT * ffs);
+            q8_x16_pair(b->sh_hq, (size_t) MAXT * q8_1_bytes(ffs), b->sa16);
+            own([q = (const void*) b->sh_hq] { q8_x16_unpair(q); });
+            std::fprintf(stderr, "fnx: FNX_DENSE_F16ACT: dense GEMVs read the activations as FP16, not q8_1\n");
         }
         b->ple_emb = dalloc<float>((size_t) MAXT * N);
         b->ple_key = dalloc<float>((size_t) 3 * MAXT * D);   // key, then room for gated and normalized rows
@@ -2005,7 +2022,7 @@ void Engine::enqueue(int T, bool dumps) {
                 prof_mark(b, PK_QKVZ);
                 const int nv = w.nv(), ch = w.conv_ch();
                 // ab beside qkvz in one launch (a fork and a join: ~5 us more; compiled for 4096..8191 rows)
-                if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 4096 && L.qkvz.n_out < 8192) {
+                if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 4096 && L.qkvz.n_out < 8192 && !b.xa16) {
                     q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
                 } else {
                     ck(cudaEventRecord(b.fork, b.st), "fork");
