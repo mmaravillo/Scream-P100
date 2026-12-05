@@ -194,6 +194,7 @@ void Gguf::convert_small_tensors() {
     const bool q6_q8 = merged_ > 0 && q6e && std::atoi(q6e) != 0;
     int q6h = 0;
     int q6n = 0;
+    int bf16e = 0;
     for (auto& kv : tensors_) {
         Tensor& t = kv.second;
         // the routed down experts of some layers: the same values as Q4_0 blocks (a shared expert in Q2_0, as five of the IQ2_XS
@@ -210,6 +211,15 @@ void Gguf::convert_small_tensors() {
             else conv::repack_q6_k_halves(t, owned_.back()), ++q6h;
             continue;
         }
+        // UD-Q8_K_XL keeps its draft layer in BF16, routed experts included: no expert kernel reads BF16 and check_supported
+        // refuses it, so a BF16 routed expert goes to Q8_0 here (in that file only the draft layer's three are). MTP drafts are
+        // verified by the main model, so the rounding moves acceptance rates, never answers.
+        if (merged_ > 0 && t.type == T_BF16 && t.name.find("_exps.") != std::string::npos) {
+            owned_.emplace_back();
+            conv::convert(t, T_Q8_0, owned_.back());
+            ++bf16e;
+            continue;
+        }
         const uint32_t want = conv::wanted_type(t.name, draft);
         if (want == 0xFFFFFFFFu || want == t.type) continue;
         owned_.emplace_back();
@@ -219,6 +229,7 @@ void Gguf::convert_small_tensors() {
     std::fprintf(stderr, "gguf: %d dense/small tensors converted to Q8_0/F32 at load (the file's routed experts keep their types)\n", converted_);
     if (q6n) std::fprintf(stderr, "gguf: FNX_Q6K_Q8: %d Q6_K expert tensors read as Q8_0 (not exact)\n", q6n);
     if (q6h) std::fprintf(stderr, "gguf: %d Q6_K expert tensors repacked as half blocks (the same values)\n", q6h);
+    if (bf16e) std::fprintf(stderr, "gguf: %d BF16 routed experts read as Q8_0 (UD-Q8_K_XL's draft layer)\n", bf16e);
 }
 
 // ---- FNX_LATENT (edge0_patch.py): Edge0-145B's latent MoE (VODNIK-edge0.md). The skeleton GGUF holds every tensor but the routed

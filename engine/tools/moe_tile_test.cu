@@ -69,9 +69,25 @@ int main(int argc, char** argv) {
     try {
         Gguf g(argv[1]);
         std::vector<int> experts;
-        for (int i = 3; i < argc; ++i) experts.push_back(std::atoi(argv[i]));
+        std::vector<std::string> named;   // arguments containing a dot filter tensor names instead of being expert numbers
+        for (int i = 3; i < argc; ++i) {
+            char* end;
+            const long v = std::strtol(argv[i], &end, 10);
+            if (*end == '\0' && end != argv[i]) experts.push_back((int) v);
+            else named.push_back(argv[i]);
+        }
         if (experts.empty()) experts = {5, 511};
         std::map<uint32_t, std::string> pick;   // the first routed-expert tensor of each type, gate/up first
+        if (!named.empty()) {
+            uint32_t k = 2000;
+            std::vector<bool> got(named.size(), false);
+            for (const auto& kv : g.tensors()) {
+                const std::string& n = kv.first;
+                if (n.find("_exps.weight") == std::string::npos) continue;
+                for (size_t f = 0; f < named.size(); ++f)
+                    if (!got[f] && n.find(named[f]) != std::string::npos) { got[f] = true; pick[k++] = n; break; }
+            }
+        } else
         for (const auto& kv : g.tensors()) {
             const std::string& n = kv.first;
             if (n.find("_exps.weight") == std::string::npos) continue;
@@ -79,6 +95,7 @@ int main(int argc, char** argv) {
             if (!pick.count(ty)) pick[ty] = n;
         }
         // also a down matrix of each type that has both, as its K (640) is not a multiple of 256
+        if (named.empty())
         for (const auto& kv : g.tensors()) {
             const std::string& n = kv.first;
             if (n.find("ffn_down_exps.weight") == std::string::npos) continue;
