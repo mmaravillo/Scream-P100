@@ -1099,6 +1099,22 @@ std::vector<int> Engine::arena_lent() const {
     return v;
 }
 
+// the count vram() reports, without its lend or reclaim: the slots holding experts now, of all, their MiB, of all
+std::string Engine::expert_facts() const {
+    const ExpertCache& ec = m_.cards[0].ec;   // every card lends the same slots (each expert is split across them)
+    long slots_full = 0, lent = 0;
+    size_t full = 0, lent_b = 0;
+    for (int p = 0; p < ec.n_pools; ++p) {
+        const int lp = arena_lent_at(0, arena_w_, p);
+        slots_full += ec.n[p], full += (size_t) ec.n[p] * ec.slot_bytes[p];
+        lent += lp, lent_b += (size_t) lp * ec.slot_bytes[p];
+    }
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "expert_slots=%ld expert_slots_full=%ld expert_cache_mib=%ld expert_cache_full_mib=%ld",
+                  slots_full - lent, slots_full, (long) ((full - lent_b) >> 20), (long) (full >> 20));
+    return buf;
+}
+
 // FNX_ARENA_ALL: the order the pools' slots are lent in and the pages each step frees. Every pool's slots are coldest first
 // (Up::expert_cache); the next slot lent is the pool front with the lowest score (the profile's share a byte), a pool
 // keeping 2 MAXT TOPK slots. A page is borrowed once a pool's lent slots cover it whole. The same on every card: they hold

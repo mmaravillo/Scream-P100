@@ -173,6 +173,9 @@ public:
     void arena_prelend();
     int prelend_ = 0;
     std::vector<int> arena_lent() const;
+    // expert-cache facts for Strata's INFO line, the stock keys (expert_slots expert_slots_full expert_cache_mib
+    // expert_cache_full_mib): a read-only picture as the load left it, no lend and no reclaim
+    std::string expert_facts() const;
     // --vram-elastic (FNX_VRAM_ELASTIC=1), between requests: `VRAM <mib>` leaves every card at least mib MiB free (the
     // K/V pool's next pages lent from the experts' slots as a K/V lend would, kept out of the pool, their memory given to
     // the driver for another program); `VRAM` or `VRAM 0` takes it back (mapped again, zeroed, the slots refilled hottest

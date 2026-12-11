@@ -4,8 +4,9 @@
 //   sfnx --serve --native MODEL.gguf --mtp RT_DIR --draft-vocab VOCAB.bin [--max-context N] [--spec K] [--lookup K]
 //        [--conversation-cache-mib M] [--batch SLOTS]
 //
-// One request alone: GEN <max_new> [key=value ...] <ids>, answered with PP <done> <total> per prompt chunk, RESUME
-// <reused>, T <id> per token (speculative: the draft layer's chain and n-gram lookups, verified a window at a time),
+// One request alone: GEN <max_new> [key=value ...] <ids>, answered with PP <done> <total> <ms> <fresh tok/s> per
+// prompt chunk, RESUME <reused>, T <id> per token (speculative: the draft layer's chain and n-gram lookups, verified
+// a window at a time),
 // DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered> <reused>, or ERR
 // (prompt_tokens: the prompt's tokens the lane holds, reused ones included; on a cancelled read as far as it got).
 // STOP any time ends it. BYIELD <slot> during its prompt read ends the read at the next chunk, the part read left in
@@ -57,6 +58,8 @@ using sfnx::Input;
 using sfnx::MAX_SLOTS;
 using sfnx::Running;
 const std::vector<int> EOS{248044, 248046};
+
+constexpr double PP_EVERY_MS = 200;   // PP lines at most this often (the last chunk's always)
 
 std::mutex out_mu;
 void say(const std::string& line) {
@@ -764,12 +767,24 @@ struct Server {
         }
     }
 
-    // a prompt read's progress for request seq: PP, the end of the read on STOP, on BYIELD or BSTOP for this slot (a
-    // batch read; slot -1, a solo read, ends on a BYIELD it can give way to), the decoding slots' windows. A decoding
-    // window that finds no room is no failure of the read's request: it ends the engine, as it does outside a read
-    std::function<void(int, int)> progress(int slot, long seq) {
-        return [this, slot, seq](int done, int total) {
-            say("PP " + std::to_string(done) + " " + std::to_string(total));
+    // a prompt read's progress for request seq: PP <done> <total> <ms> <fresh tok/s> (the ms since the read started,
+    // fresh excluding the reused prefix; a PP at most PP_EVERY_MS apart, the last chunk's always), the end of the
+    // read on STOP, on BYIELD or BSTOP for this slot (a batch read; slot -1, a solo read, ends on a BYIELD it can
+    // give way to), the decoding slots' windows. A decoding window that finds no room is no failure of the read's
+    // request: it ends the engine, as it does outside a read
+    std::function<void(int, int)> progress(int slot, long seq, const fnx::GenStats& st) {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto last_pp = t0;
+        return [this, slot, seq, t0, last_pp, &st](int done, int total) mutable {
+            const auto now = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(now - t0).count();
+            if (done >= total - 1 || std::chrono::duration<double, std::milli>(now - last_pp).count() >= PP_EVERY_MS) {
+                char buf[96];
+                std::snprintf(buf, sizeof buf, "PP %d %d %.1f %.1f", done, total, ms,
+                              1000.0 * (done > st.reused ? done - st.reused : 0) / std::max(ms, 1e-3));
+                say(buf);
+                last_pp = now;
+            }
             if (in.stop_now) throw Interrupted{done};
             if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
             if (!any_decoding()) return;
@@ -856,7 +871,7 @@ struct Server {
         fnx::GenStats st;
         try {
             reading = slot;
-            s.read(r.ids, st, progress(-1, r.seq), r.hints);
+            s.read(r.ids, st, progress(-1, r.seq, st), r.hints);
             reading = -1;
         } catch (const Interrupted& it) {
             reading = -1;
@@ -957,7 +972,7 @@ struct Server {
         fnx::GenStats st;
         try {
             reading = i;
-            s.read(r.ids, st, progress(i, r.seq), r.hints);
+            s.read(r.ids, st, progress(i, r.seq, st), r.hints);
             reading = -1;
         } catch (const Interrupted& it) {
             reading = -1;
@@ -1190,7 +1205,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "sfnx: %d cards builds and passes the CPU checks but has not been validated on hardware "
                                  "(docs/verification.md, \"Other card counts\")\n", fnx::NCARD);
         say("INFO engine=sfnx version=0.2 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) + " logit_bias=1" +
-            (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : ""));
+            (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : "") + " " + e->expert_facts());
         say("READY " + std::to_string(a.max_ctx) + " stop");
         std::thread reader([&] { in.run(); });
         reader.detach();
