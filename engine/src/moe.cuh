@@ -20,9 +20,12 @@ template <int T> constexpr int rr_rows() { return RR_THREADS / 32 / RR_WPR * rr_
 // one warp: the layer's jobs whose experts are in a slot keep it (ref 2: not to be taken); each other one takes the
 // slot of the layer's pool that the pool's CLOCK hand reaches first with ref 0 (a ref 1 it passes drops to 0), its old
 // expert pointing back at RAM. The hand goes round the pool's slots past its lent ones. list: how many took a slot,
-// then their ids
-__device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache& ec, int* list, int cpu = 0, int* cpu_list = nullptr, int cpu_share = 100) {
+// then their ids. ctr (the monitor's hit rate, CardBuf hit_ctr): [0] gains this window's nj distinct jobs, [1] the
+// misses it lists (the slots taken, plus the CPU's with the CPU paths); two lane-0 atomics a layer-window at most
+__device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache& ec, int* list, int cpu = 0, int* cpu_list = nullptr, int cpu_share = 100,
+                           unsigned long long* ctr = nullptr) {
     const int lane = threadIdx.x & 31, base = layer * NEXP, p = ec.pool_of[layer], lent = ec.lent[p];
+    if (ctr && lane == 0) atomicAdd(&ctr[0], (unsigned long long) nj);   // the lookups, every job that reaches the plan's pools
     // an arena's pools hold every expert until it lends, and then only its own pool's experts can be missing
     if (ec.arena_full && ((p != ec.arena_pool && !ec.arena_all) || lent == 0)) {
         if (lane == 0) {
@@ -74,7 +77,10 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
             m += __popc(miss);
         }
         __syncwarp();
-        if (lane == 0) list[0] = m;
+        if (lane == 0) {
+            list[0] = m;
+            if (ctr) atomicAdd(&ctr[1], (unsigned long long) m);   // FNX_CPU_EXPERTS: the misses are the CPU's list, none takes a slot
+        }
         return;
     }
     const int s0 = ec.s0[p] + lent, n = ec.n[p] - lent - ec.lent[EC_POOLS + p];   // lent[EC_POOLS + p]: the pool's last slots, the prompt path's (FNX_PF_LEND)
@@ -91,7 +97,10 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
             m += __popc(miss);
         }
         __syncwarp();
-        if (lane == 0) cpu_list[0] = m, list[0] = 0;
+        if (lane == 0) {
+            cpu_list[0] = m, list[0] = 0;
+            if (ctr) atomicAdd(&ctr[1], (unsigned long long) m);   // every miss to the CPU, as with cpu 1
+        }
         return;
     }
     for (int j = lane; j < nj; j += 32)
@@ -150,7 +159,10 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
             }
             __syncwarp();
             for (int i = lane; i < kk; i += 32) mlist[i] = keep[i];
-            if (lane == 0) cpu_list[0] = kc;
+            if (lane == 0) {
+                cpu_list[0] = kc;
+                if (ctr) atomicAdd(&ctr[1], (unsigned long long) kc);   // the CPU's part; the slots taken join at the end
+            }
             m = kk;
             __syncwarp();
         }
@@ -236,6 +248,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
     if (lane == 0) {
         ec.hand[p] = s0 + hand;
         list[0] = k;
+        if (ctr) atomicAdd(&ctr[1], (unsigned long long) k);   // the slots taken (cpu 0: all the misses; cpu 2: the copied part)
     }
 }
 
@@ -546,7 +559,7 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const uint16_t* __r
     if (rr_t && e == 0) rr_tt[rr_tn & 4095u][3] = rr_now();
     if (!ec.n_slots) return;
     __syncthreads();
-    if (warp == 0) cache_plan(gu, nj, layer, ec, list, rt.cpu, rt.cpu_list, rt.cpu_share);
+    if (warp == 0) cache_plan(gu, nj, layer, ec, list, rt.cpu, rt.cpu_list, rt.cpu_share, rt.ctr);
     if (rr_t && e == 0) rr_tt[rr_tn & 4095u][4] = rr_now();
     if (!rt.box && !rt.cpu_dev) return;
     // FNX_FOLD 1: the list to the copy engine (k_dma_publish) and the listed experts' jobs marked (k_jobs_split), launches of their own before

@@ -283,7 +283,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             b->dense[T] = dalloc<Job>(1);
             ck(cudaMemcpy(b->dense[T], &j, sizeof j, cudaMemcpyHostToDevice), "dense job");
         }
-        if (w.ec.n_slots) b->cache_list = dalloc<int>(1 + P), b->cpu_list = dalloc<int>(1 + P);
+        if (w.ec.n_slots) {
+            b->cache_list = dalloc<int>(1 + P), b->cpu_list = dalloc<int>(1 + P);
+            b->hit_ctr = dalloc<unsigned long long>(2);
+            ck(cudaMemset(b->hit_ctr, 0, 2 * sizeof(unsigned long long)), "hit counters");
+        }
         b->gu = dalloc<float>((size_t) (P + MAXT) * 2 * ffs);
         b->part = dalloc<float>((size_t) (P + MAXT) * N);
         if (p100_rows_on()) {
@@ -1494,6 +1498,21 @@ std::vector<unsigned long long> Engine::probe_counts() const {
     return v;
 }
 
+// the expert cache's hit rate since the engine started, summed over the cards: the distinct routed jobs the plan saw
+// and the misses among them (the monitor's column: hits = lookups - misses). b.st carries the plan (the window graphs
+// launch on it too), so its sync lands every window's atomics written so far
+void Engine::cache_counters(unsigned long long& lookups, unsigned long long& misses) const {
+    lookups = misses = 0;
+    for (CardBuf* b : cb_) {
+        if (!b->hit_ctr) continue;
+        unsigned long long v[2];
+        ck(cudaSetDevice(b->dev), "set");
+        ck(cudaMemcpyAsync(v, b->hit_ctr, sizeof v, cudaMemcpyDeviceToHost, b->st), "hit counters");
+        ck(cudaStreamSynchronize(b->st), "hit counters");
+        lookups += v[0], misses += v[1];
+    }
+}
+
 std::vector<unsigned> Engine::route_counts() const {
     const CardBuf& b = *cb_[0];
     if (!b.route_cnt) return {};
@@ -2015,6 +2034,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     const int cpu_share_t = cpu_share.first + (cpu_share.second - cpu_share.first) * (std::max(1, std::min(T, MAXT)) - 1) / (MAXT - 1);
     const bool cpu_sp = cpu && cpu_share_t < 100;
     RouteTail rt;
+    rt.ctr = b.hit_ctr;   // the plan's hit rate counters (cache_plan, moe.cuh; null without an expert cache)
     if (b.ekeep && lyr >= 0 && lyr < NL) rt.keep = b.ekeep + (size_t) lyr * (NEXP / 32);   // FNX_EXPERT_MASK (maska_patch.py)
     if (cpu) rt.cpu = cpu_sp ? 2 : 1, rt.cpu_dev = p100_cpu_dev(b.cpux);
     if (cpu_sp) rt.cpu_list = b.cpu_list, rt.cpu_share = cpu_share_t;
@@ -2069,7 +2089,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
                 p100_cache_copy(l, L.gu_e_stride, L.down_e_stride, w.ec, b.cache_list, b.st3);
                 ck(cudaEventRecord(b.join2, b.st3), "join2");
             }
-        } else if (live) moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, b.cache_list, b.st, plan_in_router ? nullptr : b.jobs_gu, b.njobs);
+        } else if (live) moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, b.cache_list, b.st, plan_in_router ? nullptr : b.jobs_gu, b.njobs, b.hit_ctr);
     }
     prof_mark(b, PK_GU);
     if (over) {

@@ -7,8 +7,11 @@
 // One request alone: GEN <max_new> [key=value ...] <ids>, answered with PP <done> <total> <ms> <fresh tok/s> per
 // prompt chunk, RESUME <reused>, T <id> per token (speculative: the draft layer's chain and n-gram lookups, verified
 // a window at a time),
-// DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered> <reused>, or ERR
+// DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered> <reused>
+// <cache_hits> <cache_lookups>, or ERR
 // (prompt_tokens: the prompt's tokens the lane holds, reused ones included; on a cancelled read as far as it got).
+// (cache_hits / cache_lookups: the distinct routed experts the plan saw during decode, of them the ones already in
+// VRAM; 0 0 with no expert cache or no decode, which the front end shows as no measurement)
 // STOP any time ends it. BYIELD <slot> during its prompt read ends the read at the next chunk, the part read left in
 // that (free) slot for a BGEN there to go on from: YIELDED <slot> <read>, then DONE ... cancel. With --batch (INFO
 // batch_slots): BGEN <slot> <max_new> ... reads a prompt into a slot (each slot a lane) between the decoding slots'
@@ -820,8 +823,8 @@ struct Server {
 
     void done_line(const fnx::GenStats& st, fnx::Finish f) {
         char buf[256];
-        std::snprintf(buf, sizeof buf, "DONE %d %d %.1f %.1f %s %ld %ld %d", st.generated, st.prompt_tokens, st.prompt_ms, st.decode_ms,
-                      fnx::finish_name(f), st.drafts_accepted, st.drafts_offered, st.reused);
+        std::snprintf(buf, sizeof buf, "DONE %d %d %.1f %.1f %s %ld %ld %d %ld %ld", st.generated, st.prompt_tokens, st.prompt_ms, st.decode_ms,
+                      fnx::finish_name(f), st.drafts_accepted, st.drafts_offered, st.reused, st.cache_hits, st.cache_lookups);
         say(buf);
     }
 
@@ -909,6 +912,9 @@ struct Server {
                      slot, st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, st.generated, st.decode_ms,
                      st.generated * 1000.0 / std::max(1.0, st.decode_ms), st.drafts_accepted, st.drafts_offered, st.rounds, st.lookup_rounds,
                      st.decode_ms / std::max(1, st.rounds));
+        if (st.cache_lookups > 0)   // reconciliation: the raw counts behind the monitor's hit rate (DONE's last two fields)
+            std::fprintf(stderr, "sfnx: expert cache: %ld of %ld lookups resident (%.1f%%)\n", st.cache_hits, st.cache_lookups,
+                         100.0 * st.cache_hits / st.cache_lookups);
         {
             const double r = std::max(1, st.rounds);
             struct rusage ru {};
