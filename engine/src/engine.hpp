@@ -150,6 +150,9 @@ public:
     std::vector<unsigned> route_counts() const;
     // FNX_PREFETCH_PROBE: distinct experts picked, guessed by the layer before's router, both, and layer-windows
     std::vector<unsigned long long> probe_counts() const;
+    // the expert cache since the engine started: the distinct routed jobs the plan saw, of them the misses (sfnx DONE's
+    // last two, as their difference at the request's decode edge; 0 with no expert cache)
+    void cache_counters(unsigned long long& lookups, unsigned long long& misses) const;
     // with FNX_ROUTE_TRACE=M: decode's picks in order, layer << 16 | expert (a window's layers run 0 .. NL - 1)
     std::vector<unsigned> route_trace(size_t from = 0) const;   // the picks from index `from` on
     void use_lane(int i);

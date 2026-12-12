@@ -326,6 +326,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     evict(0);
     prompt_ = prompt;
     st.prompt_ms = ms_since(t0);
+    e_.cache_counters(ctr_lo_, ctr_mi_); ctr_base_ = true;   // the hit rate is the plan's delta across generate()'s windows
 }
 
 void Session::checkpoint(Conv& c) {
@@ -990,6 +991,12 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     prompt_.clear();
     timing_ = nullptr;
     st.decode_ms = ms_since(t0);
+    if (ctr_base_) {   // the monitor's expert cache hit rate: what the plan saw during this decode only
+        unsigned long long lo = 0, mi = 0;
+        e_.cache_counters(lo, mi);
+        ctr_base_ = false;
+        if (lo > ctr_lo_) st.cache_lookups = (long) (lo - ctr_lo_), st.cache_hits = (long) ((lo - ctr_lo_) - (mi - ctr_mi_));
+    }
     e_.noc_report();   // memo_patch.py
     return fin;
 }

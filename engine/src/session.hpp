@@ -67,6 +67,9 @@ struct GenStats {
     double verify_ms = 0, verify_gpu_ms = 0, launch_ms = 0, draft_ms = 0, draft_gpu_ms = 0, commit_ms = 0;
     double embed_ms = 0;
     int draft_calls = 0;
+    // the expert cache during decode (sfnx DONE's last two): the distinct routed jobs the router's plan saw, of them
+    // the ones already resident in VRAM (0: no expert cache, or the request never decoded: the monitor's hit rate)
+    long cache_lookups = 0, cache_hits = 0;
 };
 
 // a prompt's cache hints (Strata's GEN keys)
@@ -134,6 +137,8 @@ private:
     std::vector<int> eos_;
     int turn_;
     int lane_;   // the engine lane this conversation runs on (made current at each call)
+    unsigned long long ctr_lo_ = 0, ctr_mi_ = 0;   // Engine::cache_counters at the prompt's end, the hit rate's baseline
+    bool ctr_base_ = false;
     std::shared_ptr<ConvCache> cache_;   // parked conversations (shared by an engine's sessions) and the budget
     using State = std::shared_ptr<Engine::SeqState>;
     using Conv = CachedConv;

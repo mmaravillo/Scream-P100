@@ -168,6 +168,10 @@ struct CardBuf {
     unsigned long long route_trace_cap = 0;
     int* cache_list = nullptr;       // moe_cache's scratch (with an ExpertCache)
     int* cpu_list = nullptr;         // FNX_CPU_SHARE: the plan's second list, the CPU's experts
+    // the monitor's expert cache hit rate (sfnx DONE's last two): [0] the distinct routed jobs the plan saw since the
+    // engine started, [1] the misses among them. Device memory: cache_plan adds with atomics, the host reads it at
+    // the request edges (Engine::cache_counters), so the graphs' replays need nothing but their fixed address
+    unsigned long long* hit_ctr = nullptr;
     // FNX_PREFETCH_PROBE=1, card 0: layer l + 1's router on layer l's FFN input, its top 10 per row (guess [NL][MAXT *
     // TOPK]) scored against layer l + 1's picks (cnt [7]: probe_counts)
     float* probe_logits = nullptr;
